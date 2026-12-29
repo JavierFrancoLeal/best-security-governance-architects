@@ -10,8 +10,10 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -96,14 +98,60 @@ def deduplicate(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(best.values(), key=lambda f: (f["file"], f["line"], f["canonical_id"]))
 
 
+def _resolve_git_head(target_dir: Path) -> str | None:
+    """Resolve current git HEAD commit SHA for provenance binding (best-effort)."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(target_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            sha = proc.stdout.strip()
+            if sha:
+                return sha
+    except Exception:
+        pass
+    return None
+
+
 def ingest_reports(
     reports_dir: Path,
     required_tools: list[str],
     semantic_findings_path: Path | None = None,
+    expected_commit_sha: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     missing: list[dict[str, Any]] = []
     raw_findings: list[dict[str, Any]] = []
     present_tools: list[str] = []
+    manifest_commit_sha: str | None = None
+
+    manifest_path = reports_dir / "run_manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest_data, dict):
+                raw_sha = manifest_data.get("commit_sha")
+                manifest_commit_sha = str(raw_sha).strip() if raw_sha else None
+        except Exception as exc:
+            if expected_commit_sha:
+                missing.append({"tool": "run_manifest", "reason": f"manifest_parse_error: {exc}", "exit_code": 3})
+
+    if expected_commit_sha:
+        if not manifest_path.is_file():
+            missing.append({
+                "tool": "run_manifest",
+                "reason": "run_manifest_missing_for_commit_sha_verification",
+                "exit_code": 3,
+            })
+        elif not manifest_commit_sha or manifest_commit_sha != expected_commit_sha:
+            missing.append({
+                "tool": "run_manifest",
+                "reason": f"commit_sha_mismatch: expected={expected_commit_sha} actual={manifest_commit_sha}",
+                "exit_code": 3,
+            })
 
     for tool in required_tools:
         candidates = [
@@ -177,6 +225,7 @@ def ingest_reports(
         return 3, {
             "schema_version": "1.2.0",
             "exit_code": 3,
+            "commit_sha": manifest_commit_sha,
             "evidence_tier": "UNVERIFIED_MISSING_TOOL",
             "tooling_gate_status": "UNVERIFIED_MISSING_TOOL",
             "ship_prohibited": True,
@@ -198,6 +247,7 @@ def ingest_reports(
     return exit_code, {
         "schema_version": "1.2.0",
         "exit_code": exit_code,
+        "commit_sha": manifest_commit_sha,
         "evidence_tier": "TOOL_VERIFIED",
         "tooling_gate_status": "TOOL_VERIFIED",
         "ship_prohibited": verdict != "SHIP",
@@ -245,30 +295,68 @@ def verify_envelope_json(envelope_path: Path, pr_author: str | None) -> tuple[in
     return (0 if ok else 2), {"verified": ok, "verdict": env.get("verdict"), "errors": errors}
 
 
-def run_tier_b_tools(target_dir: Path, reports_dir: Path, required_tools: list[str]) -> None:
-    """Execute installed Tier B CLI scanners (semgrep, gitleaks, osv-scanner, trivy) and write SARIF reports."""
+def run_tier_b_tools(target_dir: Path, reports_dir: Path, required_tools: list[str]) -> dict[str, Any]:
+    """Execute installed Tier B CLI scanners (semgrep, gitleaks, osv-scanner, trivy) and write SARIF reports + provenance manifest."""
     reports_dir.mkdir(parents=True, exist_ok=True)
+    # Purge any stale SARIF files for required tools and sec_cpu_scanner before running
+    for tool in required_tools:
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", tool):
+            raise ValueError(f"Unsafe tool name '{tool}': expected [A-Za-z0-9._-]+")
+        for stale in (
+            reports_dir / f"{tool}.sarif",
+            reports_dir / f"{tool}.sarif.json",
+            reports_dir / f"{tool.replace('-', '_')}.sarif",
+        ):
+            if stale.is_file():
+                stale.unlink()
+    for stale_extra in (reports_dir / "sec_cpu_scanner.sarif", reports_dir / "run_manifest.json"):
+        if stale_extra.is_file():
+            stale_extra.unlink()
+
     commands: dict[str, list[str]] = {
         "semgrep": ["semgrep", "scan", "--sarif", "--config", "auto", "--output", str(reports_dir / "semgrep.sarif"), str(target_dir)],
         "gitleaks": ["gitleaks", "dir", str(target_dir), "--report-format", "sarif", "--report-path", str(reports_dir / "gitleaks.sarif")],
         "osv-scanner": ["osv-scanner", "scan", "--format", "sarif", "--output", str(reports_dir / "osv-scanner.sarif"), "-r", str(target_dir)],
         "trivy": ["trivy", "fs", "--format", "sarif", "--output", str(reports_dir / "trivy.sarif"), str(target_dir)],
     }
+    tool_status: dict[str, dict[str, Any]] = {}
     for tool in required_tools:
         cmd = commands.get(tool)
         if not cmd or not shutil.which(cmd[0]):
+            tool_status[tool] = {"executed": False, "returncode": 127, "sarif_written": False}
             continue
-        subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=180)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=180)
+        sarif_path = reports_dir / f"{tool}.sarif"
+        tool_status[tool] = {
+            "executed": True,
+            "returncode": proc.returncode,
+            "sarif_written": sarif_path.is_file(),
+        }
     # Also run bundled Tier A sec_cpu_scanner
     sec_scanner = Path(__file__).resolve().parent / "sec_cpu_scanner.py"
     if sec_scanner.is_file():
-        subprocess.run(
+        proc = subprocess.run(
             [sys.executable, str(sec_scanner), "--target", str(target_dir), "--sarif-output", str(reports_dir / "sec_cpu_scanner.sarif")],
             capture_output=True,
             text=True,
             check=False,
             timeout=60,
         )
+        tool_status["sec_cpu_scanner"] = {
+            "executed": True,
+            "returncode": proc.returncode,
+            "sarif_written": (reports_dir / "sec_cpu_scanner.sarif").is_file(),
+        }
+
+    manifest: dict[str, Any] = {
+        "schema_version": "1.2.0",
+        "commit_sha": _resolve_git_head(target_dir),
+        "target_dir": str(target_dir),
+        "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "tools": tool_status,
+    }
+    (reports_dir / "run_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
 
 
 def main() -> int:
@@ -277,6 +365,7 @@ def main() -> int:
     parser.add_argument("--run-tools", type=Path, default=None, help="Execute installed Tier B tools + Tier A scanner against target directory before ingesting")
     parser.add_argument("--required-tools", type=str, default=",".join(REQUIRED_TOOLS), help="Comma-separated required tools")
     parser.add_argument("--semantic-findings", type=Path, default=None, help="Optional JSON file of Clean-Room STATIC_LLM_INFERRED findings")
+    parser.add_argument("--commit-sha", type=str, default=None, help="Require run_manifest.json commit_sha to match this exact SHA (fail-closed exit 3)")
     parser.add_argument("--out", type=Path, default=None, help="Write normalized JSON summary to path")
     parser.add_argument("--verify-envelope", type=Path, default=None, help="Verify JSON Verdict Envelope human_signoff invariants")
     parser.add_argument("--pr-author", type=str, default=None, help="PR author identity for independent approver check")
@@ -295,7 +384,12 @@ def main() -> int:
     if args.run_tools:
         run_tier_b_tools(args.run_tools.resolve(), args.reports.resolve(), req)
     try:
-        rc, summary = ingest_reports(args.reports, req, semantic_findings_path=args.semantic_findings)
+        rc, summary = ingest_reports(
+            args.reports,
+            req,
+            semantic_findings_path=args.semantic_findings,
+            expected_commit_sha=args.commit_sha,
+        )
     except ValueError as exc:
         print(json.dumps({"error": str(exc), "exit_code": 3}, indent=2), file=sys.stderr)
         return 3
